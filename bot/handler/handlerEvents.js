@@ -1,8 +1,108 @@
 const fs = require("fs-extra");
 const path = require("path");
+const stats = require("../stats.js");
 const nullAndUndefined = [undefined, null];
+
+// Spam dedupe: same user + same command + same args within 3s -> only the
+// first runs, repeats are silently ignored (no reply, no added delay).
+// Different commands or different args or different users always run.
+// Recorded before the command runs so concurrent repeats are blocked too
+// (the existing countDown only starts after a command finishes and replies
+// a "waiting" message, which is itself extra spam).
+const SPAM_DEDUPE_WINDOW_MS = 3000;
+const spamDedupeSeen = new Map();
+function isSpamDuplicate(key, now = Date.now()) {
+	const last = spamDedupeSeen.get(key);
+	if (last !== undefined && now - last < SPAM_DEDUPE_WINDOW_MS)
+		return true;
+	spamDedupeSeen.set(key, now);
+	if (spamDedupeSeen.size > 5000) {
+		for (const [k, t] of spamDedupeSeen)
+			if (now - t >= SPAM_DEDUPE_WINDOW_MS)
+				spamDedupeSeen.delete(k);
+	}
+	return false;
+}
 // const { config } = global.GoatBot;
 // const { utils } = global;
+
+// Receipt gate: read/delivered receipts only for real incoming messages
+// (type "message" / "message_reply" with a messageID, not our own, not
+// E2EE, not a stale backlog replay). Previously every event except
+// typ/presence fired both receipts — reactions, read_receipts, unsends,
+// edits, admin/log events and our own messages included — hundreds of
+// receipt calls per run against a handful of commands (receipt storm).
+const RECEIPT_READ_WINDOW_MS = 5000; // markAsRead(thread) covers the whole
+// thread up to now, so coalesce bursts: at most one per thread per window,
+// with one trailing call if more messages arrived inside the window.
+const RECEIPT_STALE_MS = 15 * 60 * 1000; // backlog replays older than this
+// were already seen/delivered long ago; re-receipting them is pure noise.
+const receiptDeliveredSeen = new Map(); // "threadID|messageID" -> ts
+const receiptLastReadAt = new Map(); // threadID -> ts of last markAsRead
+const receiptPendingRead = new Map(); // threadID -> trailing timer
+
+function isRealMessageEvent(event, botID) {
+	if (!event || event.isE2EE)
+		return false;
+	if (event.type !== "message" && event.type !== "message_reply")
+		return false;
+	if (!event.threadID || !event.messageID)
+		return false;
+	const senderID = event.senderID || event.userID || event.author;
+	if (botID && senderID && String(senderID) === String(botID))
+		return false; // our own message echo — nothing to receipt
+	const ts = Number(event.timestamp);
+	if (Number.isFinite(ts) && ts > 0) {
+		const tsMs = ts < 1e12 ? ts * 1000 : ts; // seconds vs ms
+		if (Date.now() - tsMs > RECEIPT_STALE_MS)
+			return false;
+	}
+	return true;
+}
+
+// Delivered receipts are per-message: claim each messageID exactly once.
+function claimDeliveredReceipt(threadID, messageID, now = Date.now()) {
+	const key = `${threadID}|${messageID}`;
+	if (receiptDeliveredSeen.has(key))
+		return false;
+	receiptDeliveredSeen.set(key, now);
+	if (receiptDeliveredSeen.size > 5000) {
+		for (const [k, t] of receiptDeliveredSeen)
+			if (now - t > RECEIPT_STALE_MS)
+				receiptDeliveredSeen.delete(k);
+	}
+	return true;
+}
+
+function fireMarkAsRead(api, threadID) {
+	try {
+		Promise.resolve(api.markAsRead(threadID)).catch(() => {});
+	} catch { }
+}
+
+// Returns true if a receipt was sent now, false if coalesced into the
+// trailing call (or no api). Bursts in one thread collapse to <=1/window.
+function markAsReadCoalesced(api, threadID, now = Date.now()) {
+	if (!api || typeof api.markAsRead !== "function" || !threadID)
+		return false;
+	const last = receiptLastReadAt.get(threadID) || 0;
+	if (now - last >= RECEIPT_READ_WINDOW_MS) {
+		receiptLastReadAt.set(threadID, now);
+		fireMarkAsRead(api, threadID);
+		return true;
+	}
+	if (!receiptPendingRead.has(threadID)) {
+		const timer = setTimeout(() => {
+			receiptPendingRead.delete(threadID);
+			receiptLastReadAt.set(threadID, Date.now());
+			fireMarkAsRead(api, threadID);
+		}, RECEIPT_READ_WINDOW_MS - (now - last));
+		if (timer.unref)
+			timer.unref();
+		receiptPendingRead.set(threadID, timer);
+	}
+	return false;
+}
 
 function getType(obj) {
 	return Object.prototype.toString.call(obj).slice(8, -1);
@@ -70,7 +170,31 @@ function getRoleConfig(utils, command, isGroup, threadData, commandName) {
 	// }
 }
 
-function isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, lang) {
+// Silent ban/admin check: onChat/onFirstChat/onReply/onReaction paths
+// pass { silent: true } — a banned or non-admin user chatting normally
+// must not make the bot send a "banned / only admin" reply to every
+// message (pure send volume). Only a real command (onStart) notifies,
+// and even then the same notice to the same user/thread is deduped for
+// 10 minutes so repeat commands don't repeat the warning.
+const BAN_NOTI_DEDUPE_MS = 10 * 60 * 1000;
+const banNotiSeen = new Map(); // "type|senderID|threadID" -> ts
+function shouldNotifyBan(type, senderID, threadID, silent, now = Date.now()) {
+	if (silent)
+		return false;
+	const key = `${type}|${senderID}|${threadID}`;
+	const last = banNotiSeen.get(key);
+	if (last !== undefined && now - last < BAN_NOTI_DEDUPE_MS)
+		return false;
+	banNotiSeen.set(key, now);
+	if (banNotiSeen.size > 5000) {
+		for (const [k, t] of banNotiSeen)
+			if (now - t >= BAN_NOTI_DEDUPE_MS)
+				banNotiSeen.delete(k);
+	}
+	return true;
+}
+
+function isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, lang, { silent = false } = {}) {
 	const config = global.GoatBot.config;
 	const { adminBot, hideNotiMessage } = config;
 
@@ -78,7 +202,7 @@ function isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, 
 	const infoBannedUser = userData.banned;
 	if (infoBannedUser.status == true) {
 		const { reason, date } = infoBannedUser;
-		if (hideNotiMessage.userBanned == false)
+		if (hideNotiMessage.userBanned == false && shouldNotifyBan("userBanned", senderID, threadID, silent))
 			message.reply(getText("userBanned", reason, date, senderID, lang));
 		return true;
 	}
@@ -89,7 +213,7 @@ function isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, 
 		&& !adminBot.includes(senderID)
 		&& !config.adminOnly.ignoreCommand.includes(commandName)
 	) {
-		if (hideNotiMessage.adminOnly == false)
+		if (hideNotiMessage.adminOnly == false && shouldNotifyBan("adminOnly", senderID, threadID, silent))
 			message.reply(getText("onlyAdminBot", null, null, null, lang));
 		return true;
 	}
@@ -102,7 +226,7 @@ function isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, 
 			&& !(threadData.data.ignoreCommanToOnlyAdminBox || []).includes(commandName)
 		) {
 			// check if only admin box
-			if (!threadData.data.hideNotiMessageOnlyAdminBox)
+			if (!threadData.data.hideNotiMessageOnlyAdminBox && shouldNotifyBan("onlyAdminBox", senderID, threadID, silent))
 				message.reply(getText("onlyAdminBox", null, null, null, lang));
 			return true;
 		}
@@ -111,7 +235,7 @@ function isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, 
 		const infoBannedThread = threadData.banned;
 		if (infoBannedThread.status == true) {
 			const { reason, date } = infoBannedThread;
-			if (hideNotiMessage.threadBanned == false)
+			if (hideNotiMessage.threadBanned == false && shouldNotifyBan("threadBanned", senderID, threadID, silent))
 				message.reply(getText("threadBanned", reason, date, threadID, lang));
 			return true;
 		}
@@ -226,30 +350,35 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		if (typeof threadData.settings.hideNotiMessage == "object")
 			hideNotiMessage = threadData.settings.hideNotiMessage;
 
-		// Mark the incoming message as read/seen before the bot replies —
-		// a real client always does this, and a bot account that only ever
-		// sends outbound messages and never sends read receipts is an easy
-		// behavioral signal for automation detection. Fire-and-forget so it
-		// never adds latency to the actual reply; skipped for E2EE threads
-		// since markAsRead isn't meaningful there. Respects the existing
-		// `autoseen` on/off toggle (scripts/cmds/autoseen.js).
-		if (!event.isE2EE && event.type !== "typ" && event.type !== "presence" && typeof api.markAsRead === "function") {
+		// Receipts: real incoming messages only (see receipt gate at top).
+		// Reactions / read_receipts / unsends / edits / log events / our own
+		// echoes / stale backlog replays get NO receipt. Fire-and-forget so
+		// it never adds latency to the actual reply.
+		const receiptEveryEvent = config.optionsFca && config.optionsFca.receiptMode === "every-event"
+			&& event && event.type !== "typ" && event.type !== "presence" && !!threadID;
+		if (receiptEveryEvent || isRealMessageEvent(event, GoatBot.botID || global.botID)) {
+			// Read/seen: respects the existing `autoseen` on/off toggle
+			// (scripts/cmds/autoseen.js), coalesced per thread so a busy
+			// group collapses to at most one markAsRead per window
+			// instead of one per message.
 			try {
 				const autoseenPath = path.join(__dirname, "..", "..", "scripts/cmds/cache/autoseen.json");
 				const autoseenOn = !fs.existsSync(autoseenPath) || (fs.readJsonSync(autoseenPath, { throws: false }) || { status: true }).status !== false;
-				if (autoseenOn) {
-					api.markAsRead(threadID).catch(() => {});
-				}
+				if (autoseenOn)
+					markAsReadCoalesced(api, threadID);
 			} catch { }
-		}
 
-		// Same idea as markAsRead above, but for the "delivered" receipt —
-		// a real client sends both automatically. Also fire-and-forget,
-		// also invisible/instant, no user-facing delay either way.
-		if (!event.isE2EE && event.type !== "typ" && event.type !== "presence" && threadID && event.messageID && typeof api.markAsDelivered === "function") {
-			try {
-				Promise.resolve(api.markAsDelivered(threadID, event.messageID)).catch(() => {});
-			} catch { }
+			// Delivered: only when config.optionsFca.autoMarkDelivery is
+			// explicitly true (it is false in config.json — previously this
+			// handler ignored that and sent a delivered HTTP POST for
+			// nearly every event anyway). Each messageID claimed once.
+			if (config.optionsFca && config.optionsFca.autoMarkDelivery === true
+				&& typeof api.markAsDelivered === "function"
+				&& event.messageID && claimDeliveredReceipt(threadID, event.messageID)) {
+				try {
+					Promise.resolve(api.markAsDelivered(threadID, event.messageID)).catch(() => {});
+				} catch { }
+			}
 		}
 
 		// Typing indicator for plain chat is intentionally not shown here —
@@ -390,6 +519,10 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					return true;
 				}
 			}
+			// ——————————————— spam dedupe ——————————————— //
+			// Same user, same command, same args within 3s: ignore silently.
+			if (isSpamDuplicate(`${senderID}|${commandName}|${args.join(" ").toLowerCase()}`))
+				return;
 			// ———————————————— countDown ———————————————— //
 			if (!client.countDown[commandName])
 				client.countDown[commandName] = {};
@@ -406,6 +539,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// ——————————————— RUN COMMAND ——————————————— //
 			const time = getTime("DD/MM/YYYY HH:mm:ss");
 			isUserCallCommand = true;
+			try { stats.recordCommand(commandName); } catch { }
 			try {
 				// analytics command call
 				(async () => {
@@ -429,6 +563,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				log.info("CALL COMMAND", `${commandName} | ${userData.name} | ${senderID} | ${threadID} | ${args.join(" ")}`);
 			}
 			catch (err) {
+				try { stats.recordError(`command:${commandName}`); } catch { }
 				log.err("CALL COMMAND", `An error occurred when calling the command ${commandName}`, err);
 				return await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "errorOccurred", time, commandName, removeHomeDir(err.stack ? err.stack.split("\n").slice(0, 5).join("\n") : JSON.stringify(err, null, 2))));
 			}
@@ -487,7 +622,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				})
 					.then(async (handler) => {
 						if (typeof handler == "function") {
-							if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode))
+							if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode, { silent: true }))
 								return;
 							try {
 								await handler();
@@ -599,7 +734,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				})
 					.then(async (handler) => {
 						if (typeof handler == "function") {
-							if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode))
+							if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode, { silent: true }))
 								return;
 							try {
 								await handler();
@@ -644,17 +779,8 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// —————————————— CHECK PERMISSION —————————————— //
 			const roleConfig = getRoleConfig(utils, command, isGroup, threadData, commandName);
 			const needRole = roleConfig.onReply;
-			if (needRole > role) {
-				if (!hideNotiMessage.needRoleToUseCmdOnReply) {
-					if (needRole == 1)
-						return await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "onlyAdminToUseOnReply", commandName));
-					else if (needRole == 2)
-						return await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "onlyAdminBot2ToUseOnReply", commandName));
-				}
-				else {
-					return true;
-				}
-			}
+			if (needRole > role)
+				return true; // silent: a reply is not a command, no warning send
 
 			const getText2 = createGetText2(langCode, `${process.cwd()}/languages/cmds/${langCode}.js`, prefix, command);
 			const time = getTime("DD/MM/YYYY HH:mm:ss");
@@ -663,7 +789,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					throw new Error(`Cannot find command with commandName: ${commandName}`);
 				const args = body ? body.split(/ +/) : [];
 				createMessageSyntaxError(commandName);
-				if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode))
+				if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode, { silent: true }))
 					return;
 				await command.onReply({
 					...parameters,
@@ -706,17 +832,8 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// —————————————— CHECK PERMISSION —————————————— //
 			const roleConfig = getRoleConfig(utils, command, isGroup, threadData, commandName);
 			const needRole = roleConfig.onReaction;
-			if (needRole > role) {
-				if (!hideNotiMessage.needRoleToUseCmdOnReaction) {
-					if (needRole == 1)
-						return await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "onlyAdminToUseOnReaction", commandName));
-					else if (needRole == 2)
-						return await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "onlyAdminBot2ToUseOnReaction", commandName));
-				}
-				else {
-					return true;
-				}
-			}
+			if (needRole > role)
+				return true; // silent: a reaction is not a command, no warning send
 			// —————————————————————————————————————————————— //
 
 			const time = getTime("DD/MM/YYYY HH:mm:ss");
@@ -726,7 +843,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				const getText2 = createGetText2(langCode, `${process.cwd()}/languages/cmds/${langCode}.js`, prefix, command);
 				const args = [];
 				createMessageSyntaxError(commandName);
-				if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode))
+				if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode, { silent: true }))
 					return;
 				await command.onReaction({
 					...parameters,
@@ -872,4 +989,22 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			typ
 		};
 	};
+};
+
+module.exports._shouldNotifyBan = shouldNotifyBan;
+module.exports._banNotiSeen = banNotiSeen;
+module.exports._isSpamDuplicate = isSpamDuplicate;
+module.exports._spamDedupeSeen = spamDedupeSeen;
+module.exports._receiptGate = {
+	isRealMessageEvent,
+	claimDeliveredReceipt,
+	markAsReadCoalesced,
+	RECEIPT_READ_WINDOW_MS,
+	_reset() {
+		receiptDeliveredSeen.clear();
+		receiptLastReadAt.clear();
+		for (const timer of receiptPendingRead.values())
+			clearTimeout(timer);
+		receiptPendingRead.clear();
+	}
 };

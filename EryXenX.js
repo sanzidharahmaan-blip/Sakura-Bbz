@@ -31,6 +31,7 @@ process.on('uncaughtException', error => {
 });
 
 const axios = require("axios");
+require("./bot/imageCache.js").install(axios, require("./logger/log.js"));
 const fs = require("fs-extra");
 const nodemailer = require("nodemailer");
 const { execSync } = require('child_process');

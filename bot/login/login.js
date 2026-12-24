@@ -43,7 +43,6 @@ const {
   watch
 } = require("fs-extra");
 const handlerWhenListenHasError = require("./handlerWhenListenHasError.js");
-const checkLiveCookie = require("./checkLiveCookie.js");
 const { buildHumanizeOptions, applyHumanizerToApi, applyHumanizerDetectors } = require("./humanizerOptions.js");
 const {
   callbackListenTime,
@@ -438,11 +437,10 @@ async function getAppStateToLogin(_0x33ba3a) {
           }
         }
       }
-      if (!(await checkLiveCookie(_0x3719a4.map(_0x5a1240 => _0x5a1240.key + '=' + _0x5a1240.value).join("; "), facebookAccount.userAgent))) {
-        const _0x5273dd = new Error("Cookie is invalid");
-        _0x5273dd.name = "COOKIE_INVALID";
-        throw _0x5273dd;
-      }
+      // No mbasic checkLiveCookie probe: an extra mbasic.facebook.com
+      // document load (mismatched UA/hints) before every login is a
+      // footprint no real session makes. fca-v2's login proof gate
+      // (homepage fb_dtsg + UID match) is the validity check now.
     }
   } catch (_0x4c2d7a) {
     if (spin) {
@@ -597,7 +595,11 @@ async function startBot(_0x3cad9e) {
     }
     let _0x54729a = false;
     login({
-      'appState': _0x812929
+      'appState': _0x812929,
+      // Session persistence: fca reuses the saved (rotated) session in
+      // account.txt on restart and writes refreshed cookies back to it,
+      // so a restart does not replay a stale cookie / re-login fresh.
+      'appStateFile': path.join(process.cwd(), "account.txt")
     }, Object.assign({}, global.GoatBot.config.optionsFca, {
       humanize: buildHumanizeOptions(global.GoatBot.config)
     }), async function (_0x3f689f, _0x4d5048) {
@@ -958,6 +960,29 @@ async function startBot(_0x3cad9e) {
       await stopListening();
       global.GoatBot.Listening = _0x4d5048.listenMqtt(_0xb703d8());
       global.GoatBot.callBackListen = _0x290401;
+      // Bot-side extras (own code): runtime stats, listener health
+      // guard, auto SQLite backup. Health guard logs silent-listener
+      // periods by default; listener refresh only when
+      // config.healthGuard.refreshOnSilence is true, and it reuses the
+      // same session (stopListening + listenMqtt), never a fresh login.
+      try {
+        global.GoatBot.stats = require("../stats.js");
+        global.GoatBot.health = require("../health.js");
+        global.GoatBot.health.start({
+          config: global.GoatBot.config,
+          log,
+          refresh: async () => {
+            await stopListening();
+            await sleep(0x3e8);
+            global.GoatBot.Listening = _0x4d5048.listenMqtt(_0xb703d8());
+            applyHumanizerToApi(_0x4d5048, global.GoatBot.config);
+            applyHumanizerDetectors(_0x4d5048);
+          }
+        });
+        require("../autoBackup.js").start({ config: global.GoatBot.config, rootDir: process.cwd(), log });
+      } catch (_healthErr) {
+        log.err("HEALTH", "health/stats/backup start failed (bot continues)", _healthErr);
+      }
       // The humanizer instance is created inside listenMqtt, so sync the
       // current config onto it now (and after every listener restart below).
       applyHumanizerToApi(_0x4d5048, global.GoatBot.config);

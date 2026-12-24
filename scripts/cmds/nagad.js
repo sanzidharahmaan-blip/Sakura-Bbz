@@ -122,20 +122,8 @@ function drawAvatar(ctx, img, cx, cy, r) {
 }
 
 async function loadTemplate() {
-  const cachePath = __dirname + "/cache/nagad_template.jpg";
-  try {
-    if (fs.existsSync(cachePath)) return await loadImage(cachePath);
-  } catch (_) {}
-  const res = await axios.get(TEMPLATE, {
-    responseType: "arraybuffer",
-    timeout: 20000
-  });
-  const buf = Buffer.from(res.data);
-  try {
-    await fs.ensureDir(__dirname + "/cache");
-    fs.writeFileSync(cachePath, buf);
-  } catch (_) {}
-  return await loadImage(buf);
+  const res = await axios.get(TEMPLATE, { responseType: "arraybuffer", timeout: 20000 });
+  return await loadImage(Buffer.from(res.data));
 }
 
 function money(n) {

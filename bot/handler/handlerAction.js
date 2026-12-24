@@ -1,5 +1,6 @@
 const createFuncMessage = global.utils.message;
 const handlerCheckDB = require("./handlerCheckData.js");
+const stats = require("../stats.js");
 
 module.exports = (
   api,
@@ -29,6 +30,10 @@ module.exports = (
   );
 
   return async function (event) {
+    // Runtime counters + listener-health signal (bot/stats.js,
+    // bot/health.js). Counted before any filtering so silence really
+    // means "nothing arrived", not "everything was filtered out".
+    try { stats.recordEvent(event); } catch {}
     // DEBUG (2026-12-18 no-reply diagnosis): log every event reaching handler
     try {
       console.log(`[DEBUG-EVENT] type=${event.type} threadID=${event.threadID} senderID=${event.senderID || event.userID || event.author} isGroup=${event.isGroup} isE2EE=${!!event.isE2EE} body=${JSON.stringify(String(event.body || "").slice(0, 60))}`);
