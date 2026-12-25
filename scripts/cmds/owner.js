@@ -1,57 +1,73 @@
+"use strict";
+
+const axios = require("axios");
 const fs = require("fs-extra");
-const request = require("request");
 const path = require("path");
 
 module.exports = {
   config: {
     name: "owner",
-    version: "1.3.0",
-    author: "Mᴏʜᴀᴍᴍᴀᴅ Aᴋᴀsʜ",
+    version: "2.0.0",
+    author: "Sumon",
     role: 0,
     shortDescription: "Owner information with image",
+    longDescription: "Show owner information with profile picture",
     category: "Information",
-    guide: {
-      en: "owner"
-    }
+    guide: "{pn}owner"
   },
 
   onStart: async function ({ api, event }) {
-    const ownerText = 
-`╭─ 👑 Oᴡɴᴇʀ Iɴғᴏ 👑 ─╮
-│ 👤 Nᴀᴍᴇ       : Mᴏʜᴀᴍᴍᴀᴅ Aᴋᴀsʜ
-│ 🧸 Nɪᴄᴋ       : Aᴋᴀsʜ
-│ 🎂 Aɢᴇ        : 18+
+    const ownerText = `╭─ 👑 Oᴡɴᴇʀ Iɴғᴏ 👑 ─╮
+│ 👤 Nᴀᴍᴇ : Sᴀɴᴢɪᴅʜᴀ Rᴀʜᴍᴀᴀɴ 亗
+│ 🧸 Nɪᴄᴋ : Sᴀɴᴢᴜ
+│ 🎂 Aɢᴇ : 18+
 │ 💘 Rᴇʟᴀᴛɪᴏɴ : Sɪɴɢʟᴇ
-│ 🎓 Pʀᴏғᴇssɪᴏɴ : Sᴛᴜᴅᴇɴᴛ
-│ 📚 Eᴅᴜᴄᴀᴛɪᴏɴ : Iɴᴛᴇʀ 2ɴᴅ Yᴇᴀʀ
-│ 🏡 Lᴏᴄᴀᴛɪᴏɴ : 𝐃𝐡𝐚𝐤𝐚 - 𝐆𝐚𝐳𝐢𝐩𝐮𝐫
+│ 🎓 Pʀᴏғᴇssɪᴏɴ : Sᴛᴜᴅʏ
+│ 📚 Eᴅᴜᴄᴀᴛɪᴏɴ : HSC 2ᴋ26
+│ 🏡 Lᴏᴄᴀᴛɪᴏɴ : Dʜᴀᴋᴀ
 ├─ 🔗 Cᴏɴᴛᴀᴄᴛ ─╮
-│ 📘 Facebook  : fb.com/akashx404 
-│ 💬 Messenger: m.me/akashx404 
-│ 📞 WhatsApp  : wa.me/01933165880
-╰────────────────╯`;
+│ 📘 Fᴀᴄᴇʙᴏᴏᴋ : http://fb.com/Saanzidha.00
+│ 💬 Mᴇssᴇɴɢᴇʀ : http://m.me/Saanzidha.00
+╰────────────────╯
+
+       💗 Tʜᴀɴᴋs Fᴏʀ Vɪsɪᴛɪɴɢ 💗`;
 
     const cacheDir = path.join(__dirname, "cache");
-    const imgPath = path.join(cacheDir, "owner.jpg");
+    const imgPath = path.join(cacheDir, "sanzu-owner.jpg");
 
-    if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir);
+    try {
+      await fs.ensureDir(cacheDir);
 
-    const imgLink = "https://i.imgur.com/1G4ZhU7.jpeg";
+      const imgLink = "https://files.catbox.moe/4b29lc.jpg";
 
-    const send = () => {
+      const response = await axios.get(imgLink, {
+        responseType: "arraybuffer",
+        timeout: 20000
+      });
+
+      await fs.writeFile(imgPath, Buffer.from(response.data));
+
       api.sendMessage(
         {
           body: ownerText,
           attachment: fs.createReadStream(imgPath)
         },
         event.threadID,
-        () => fs.unlinkSync(imgPath),
+        async (err) => {
+          await fs.remove(imgPath).catch(() => {});
+          if (err) console.log("OWNER SEND ERROR:", err);
+        },
         event.messageID
       );
-    };
 
-    request(encodeURI(imgLink))
-      .pipe(fs.createWriteStream(imgPath))
-      .on("close", send);
+    } catch (error) {
+      console.log("OWNER IMAGE ERROR:", error.message);
+
+      api.sendMessage(
+        ownerText,
+        event.threadID,
+        event.messageID
+      );
+    }
   }
 };
